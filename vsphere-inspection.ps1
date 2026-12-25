@@ -16,7 +16,11 @@
       7. vCenter 性能：CPU/内存使用率、磁盘延迟、虚拟磁盘与挂载点一一对应表
       8. 证书有效期：vCenter 入口证书与各 ESXi 主机证书到期时间
       9. 事件与告警：近期红色/黄色告警、错误事件
-     10. 问题汇总：全部异常项分级汇总、处理建议与巡检结论
+     10. 集群巡检：集群内主机资源状态、主机时间配置（NTP 一致性）、集群 HA、
+         集群网络端口组、集群共享存储 LUN、集群存储适配器、集群内虚拟机状态
+     11. 报警转发：告警定义的动作配置（邮件/SNMP/脚本），活动告警未配置转发时告警
+     12. 存储设备：每台主机的 SCSI LUN 运行状态（对应"存储设备状态"巡检项）
+     13. 问题汇总：全部异常项分级汇总、处理建议与巡检结论
     报告样式主题已内嵌在脚本中（Base64 Zip）：优先使用与脚本同目录的 report-theme 目录，
     不存在时自动解包内嵌资源，因此只需复制本脚本单个文件即可生成带完整样式与脚本的报告。
 .PARAMETER vCenter
@@ -56,6 +60,8 @@
     .\vsphere-inspection.ps1 -vCenter "192.168.1.10" -CpuWarn 80 -DsWarn 75
 
 .NOTES
+    版本: 1.1.0（2026-12-25），变更记录见同目录 CHANGELOG.md；版本号定义在脚本 param 块后的 $ScriptVersion。
+
     需要 PowerCLI 12.x+（兼容 vSphere 6.7/7.0）。首次使用请先执行：
     Install-Module VMware.PowerCLI -Scope CurrentUser
     Set-PowerCLIConfiguration -InvalidCertificateAction Ignore -Confirm:$false
@@ -146,6 +152,12 @@ param(
     [ValidateRange(0.01, 100)]
     [double]$DiskMatchToleranceGB = 1
 )
+
+# ==================== 版本信息 ====================
+# 语义化版本（主版本.次版本.修订号）：发布时同步更新本处、CHANGELOG.md 与 git tag（如 v1.1.0）。
+# 报表封面/附录中的工具版本取自这里，避免文档与代码版本脱节。
+$ScriptVersion = '1.1.0'
+$ScriptReleaseDate = '2026-12-25'
 
 # 脚本所在目录：ISE/粘贴执行时 $PSScriptRoot 为空，回退到当前目录
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
@@ -269,6 +281,12 @@ function Get-Advice {
         'Tools' { return '升级或重装 VMware Tools（Windows 可启用自动升级策略，Linux 使用 open-vm-tools）。' }
         '快照' { return '及时合并（删除）多余快照；快照长期保留会占用数据存储并拖慢虚拟机磁盘性能。' }
         '气球内存' { return '宿主机内存不足触发气球回收：减少该主机虚拟机数量或增加物理内存，避免内存过度分配。' }
+        'HA|准入控制' { return '集群 HA：在 vCenter→集群→配置→vSphere HA 中启用 HA 与准入控制，并按可用主机数设置故障切换级别；单主机集群不启用 HA 属正常。' }
+        '端口组|VLAN' { return '检查端口组在集群各主机上的 VLAN 与安全策略是否一致；补齐缺失端口组或统一 VLAN，避免虚拟机迁移后网络中断。' }
+        '共享存储|LUN' { return '检查共享存储的 FC/iSCSI 链路与阵列映射，确认集群内所有主机都能看到同一 LUN；不可访问时先在主机→存储→设备中重新扫描。' }
+        '适配器|HBA|iSCSI' { return '存储适配器状态异常：检查 HBA 驱动、光模块与交换机端口，确认多路径无单点；必要时重新扫描存储或重启主机。' }
+        '存储设备' { return '存储设备运行状态异常：在主机→存储→设备中查看该设备的路径与运行状态，确认阵列 LUN 与多路径正常后重新扫描。' }
+        '转发|报警动作|告警动作' { return '为关键告警配置报警动作（发送邮件 / SNMP Trap / 执行脚本），确保红色告警能够通知到运维人员。' }
         '电源|冗余电源|PSU|Battery|Battery' { return '登录服务器管理口（iLO/iDRAC/iBMC）查看电源模块与电池日志；冗余电源告警需尽快更换故障电源模块，避免单路供电风险；检查机房供电与 PDU。' }
         '主机存储|本机数据存储' { return '该主机上的数据存储水位偏高：清理 ISO/模板/快照或扩容；本地存储告警需尽快迁移虚拟机到共享存储或扩容，避免写满导致 VM 停摆。' }
         '就绪' { return 'CPU 就绪时间高说明 CPU 争用：降低该主机 vCPU 超分比，或迁移部分虚拟机到其他主机。' }
@@ -996,6 +1014,324 @@ foreach ($h in $hosts) {
     }
 }
 
+# ==================== 5b. 集群巡检 ====================
+# 覆盖巡检清单：集群内主机资源状态、集群内主机时间配置、集群 HA 状态、
+# 集群网络端口组、集群共享存储 LUN、集群存储适配器、集群内虚拟机状态；
+# 另外采集每台主机的存储设备（SCSI LUN）运行状态。
+$clusterRows     = [System.Collections.Generic.List[object]]::new()  # 集群概览
+$clusterHostRows = [System.Collections.Generic.List[object]]::new()  # 集群内主机资源状态
+$clusterTimeRows = [System.Collections.Generic.List[object]]::new()  # 集群内主机时间配置
+$clusterHaRows   = [System.Collections.Generic.List[object]]::new()  # 集群 HA / DRS 状态
+$clusterNetRows  = [System.Collections.Generic.List[object]]::new()  # 集群网络端口组
+$clusterLunRows  = [System.Collections.Generic.List[object]]::new()  # 集群共享存储 LUN
+$clusterHbaRows  = [System.Collections.Generic.List[object]]::new()  # 集群存储适配器
+$clusterVmRows   = [System.Collections.Generic.List[object]]::new()  # 集群内虚拟机状态
+$storageDevRows  = [System.Collections.Generic.List[object]]::new()  # 主机存储设备（SCSI LUN）
+
+# 主机名 -> 主机巡检行，供集群汇总复用 CPU/内存使用率
+$hostRowMap = @{}
+foreach ($r in $hostRows) { $hostRowMap[[string]$r.'主机名'] = $r }
+
+$clusters = @()
+try { $clusters = @(Get-Cluster -ErrorAction SilentlyContinue | Sort-Object Name) } catch {}
+
+foreach ($cl in $clusters) {
+    $ch = @(); $cds = @(); $cvm = @()
+    try { $ch  = @(Get-VMHost -Location $cl -ErrorAction SilentlyContinue) } catch {}
+    try { $cds = @(Get-Datastore -Location $cl -ErrorAction SilentlyContinue) } catch {}
+    try { $cvm = @(Get-VM -Location $cl -ErrorAction SilentlyContinue) } catch {}
+
+    $vmCountByHost = @{}
+    foreach ($v in $cvm) {
+        $hk = ''
+        try { $hk = [string]$v.VMHost.Name } catch {}
+        if ($hk) {
+            if (-not $vmCountByHost.ContainsKey($hk)) { $vmCountByHost[$hk] = 0 }
+            $vmCountByHost[$hk]++
+        }
+    }
+
+    # ---- 集群资源汇总（CPU 核数 / 内存 / 使用率 / vCPU 超分比） ----
+    $cpuVals = @(); $memVals = @(); $cores = 0; $memGB = 0.0
+    foreach ($h in $ch) {
+        $hr = $hostRowMap[[string]$h.Name]
+        if ($hr) {
+            if ($null -ne $hr.'CPU 使用率%' -and "$($hr.'CPU 使用率%')" -ne '-') { $cpuVals += [double]$hr.'CPU 使用率%' }
+            if ($null -ne $hr.'内存使用率%' -and "$($hr.'内存使用率%')" -ne '-') { $memVals += [double]$hr.'内存使用率%' }
+        }
+        try { $cores += [int]$h.ExtensionData.Hardware.CpuInfo.NumCpuCores } catch {}
+        try { $memGB += [double]$h.MemoryTotalGB } catch {}
+    }
+    $cpuAvgC = if ($cpuVals.Count -gt 0) { [math]::Round((($cpuVals | Measure-Object -Average).Average), 1) } else { $null }
+    $memAvgC = if ($memVals.Count -gt 0) { [math]::Round((($memVals | Measure-Object -Average).Average), 1) } else { $null }
+    $vcpu = 0
+    foreach ($v in $cvm) { try { $vcpu += [int]$v.NumCpu } catch {} }
+    $vcpuRatio = if ($cores -gt 0) { [math]::Round($vcpu / [double]$cores, 1) } else { $null }
+
+    # ---- HA / DRS 配置 ----
+    $das = $null; $drsCfg = $null
+    try { $das = $cl.ExtensionData.Configuration.DasConfig } catch {}
+    try { $drsCfg = $cl.ExtensionData.Configuration.DrsConfig } catch {}
+    $haEnabled = if ($das) { [bool]$das.Enabled } else { [bool]$cl.HAEnabled }
+    $drsEnabled = if ($drsCfg) { [bool]$drsCfg.Enabled } else { [bool]$cl.DrsEnabled }
+    $hostMonitoring = '-'
+    $admission = '-'
+    $failover = '-'
+    $isolation = '-'
+    $drsLevel = '-'
+    if ($das) {
+        $hostMonitoring = switch ([string]$das.HostMonitoring) { 'enabled' { '已启用' } 'disabled' { '未启用' } default { if ($das.HostMonitoring) { [string]$das.HostMonitoring } else { '-' } } }
+        $admission = if ($das.AdmissionControlEnabled) { '已启用' } else { '未启用' }
+        $failover = if ([int]$das.FailoverLevel -gt 0) { "允许 $($das.FailoverLevel) 台故障" } else { '-' }
+        try {
+            if ($das.DefaultVmSettings -and $das.DefaultVmSettings.IsolationResponse) { $isolation = [string]$das.DefaultVmSettings.IsolationResponse }
+        } catch {}
+    }
+    if ($drsCfg) {
+        $drsLevel = switch ([string]$drsCfg.AutomationLevel) { 'fullyAutomated' { '全自动' } 'partiallyAutomated' { '半自动' } 'manual' { '手动' } default { if ($drsCfg.AutomationLevel) { [string]$drsCfg.AutomationLevel } else { '-' } } }
+    }
+
+    # ---- 集群内主机资源状态 ----
+    $resLevel = '正常'
+    $badConn = @($ch | Where-Object { $_.ConnectionState -ne 'Connected' })
+    if ($ch.Count -eq 0) {
+        $resLevel = '警告：集群内无主机'
+    } elseif ($badConn.Count -gt 0) {
+        $resLevel = '严重：存在未连接主机'
+        Add-Finding '集群' $cl.Name ("集群内主机连接异常: " + (($badConn | ForEach-Object { "$($_.Name)($($_.ConnectionState))" }) -join ', ')) '严重' '' 'ClusterHostRes'
+    }
+    if ($null -ne $cpuAvgC -and $cpuAvgC -ge $CpuWarn) {
+        if ($resLevel -eq '正常') { $resLevel = '警告：CPU 使用率偏高' }
+        Add-Finding '集群' $cl.Name "集群平均 CPU 使用率 $cpuAvgC% >= $CpuWarn%" '告警' '' 'ClusterHostRes'
+    }
+    if ($null -ne $memAvgC -and $memAvgC -ge $MemWarn) {
+        if ($resLevel -eq '正常') { $resLevel = '警告：内存使用率偏高' }
+        Add-Finding '集群' $cl.Name "集群平均内存使用率 $memAvgC% >= $MemWarn%" '告警' '' 'ClusterHostRes'
+    }
+    if ($null -ne $vcpuRatio -and $vcpuRatio -gt 4) {
+        if ($resLevel -eq '正常') { $resLevel = '警告：vCPU 超分比过高' }
+        Add-Finding '集群' $cl.Name "vCPU 超分比 $($vcpuRatio):1 过高（建议 <= 4:1）" '告警' '' 'ClusterHostRes'
+    }
+    $sharedDs = @($cds | Where-Object { $_.ExtensionData.Summary.MultipleHostAccess })
+    $clusterRows.Add([PSCustomObject]@{
+        '集群' = $cl.Name
+        '主机数' = "$(@($ch | Where-Object { $_.ConnectionState -eq 'Connected' }).Count)/$($ch.Count)"
+        'CPU 核数' = $cores
+        '内存(GB)' = [math]::Round($memGB, 1)
+        'CPU 使用率%' = if ($null -ne $cpuAvgC) { $cpuAvgC } else { '-' }
+        '内存使用率%' = if ($null -ne $memAvgC) { $memAvgC } else { '-' }
+        'vCPU 超分比' = if ($null -ne $vcpuRatio) { "${vcpuRatio}:1" } else { '-' }
+        '共享存储数' = $sharedDs.Count
+        '虚拟机数' = $cvm.Count
+        'HA' = if ($haEnabled) { '已启用' } else { '未启用' }
+        'DRS' = if ($drsEnabled) { "已启用($drsLevel)" } else { '未启用' }
+        '状态' = $resLevel
+    })
+
+    foreach ($h in $ch) {
+        $hr = $hostRowMap[[string]$h.Name]
+        $hCores = '-'; $hMem = '-'
+        try { $hCores = [int]$h.ExtensionData.Hardware.CpuInfo.NumCpuCores } catch {}
+        try { $hMem = [math]::Round([double]$h.MemoryTotalGB, 1) } catch {}
+        $clusterHostRows.Add([PSCustomObject]@{
+            '集群' = $cl.Name
+            '主机' = $h.Name
+            '连接状态' = $h.ConnectionState
+            'CPU 核数' = $hCores
+            '内存(GB)' = $hMem
+            'CPU 使用率%' = if ($hr) { $hr.'CPU 使用率%' } else { '-' }
+            '内存使用率%' = if ($hr) { $hr.'内存使用率%' } else { '-' }
+            '虚拟机数' = if ($vmCountByHost.ContainsKey([string]$h.Name)) { $vmCountByHost[[string]$h.Name] } else { 0 }
+        })
+    }
+
+    # ---- 集群内主机时间配置（NTP 一致性） ----
+    $ntpSets = @{}
+    foreach ($h in $ch) {
+        $ntpServers = @(); $ntpRunning = '获取失败'
+        try {
+            $ntpServers = @(Get-VMHostNtpServer -VMHost $h -ErrorAction Stop)
+            $ntpSvcX = Get-VMHostService -VMHost $h -ErrorAction SilentlyContinue | Where-Object Key -eq 'ntpd'
+            $ntpRunning = if ($ntpSvcX.Running) { '运行中' } else { '已停止' }
+        } catch {}
+        $ntpKey = ($ntpServers -join ',')
+        if ($ntpKey) { $ntpSets[$ntpKey] = $true }
+        $timeOk = ($ntpRunning -eq '运行中') -and ($ntpServers.Count -gt 0)
+        $clusterTimeRows.Add([PSCustomObject]@{
+            '集群' = $cl.Name
+            '主机' = $h.Name
+            'NTP 服务器' = if ($ntpKey) { $ntpKey } else { '未配置' }
+            'NTP 服务' = $ntpRunning
+            '状态' = if ($timeOk) { '正常' } else { '警告：时间源未就绪' }
+        })
+    }
+    if ($ch.Count -gt 1 -and $ntpSets.Count -gt 1) {
+        Add-Finding '集群' $cl.Name "集群内主机 NTP 源不一致（存在 $($ntpSets.Count) 种配置）" '告警' '' 'ClusterHostTime'
+    }
+
+    # ---- 集群 HA 状态 ----
+    $haStatus = '正常'
+    if ($ch.Count -gt 1 -and -not $haEnabled) {
+        $haStatus = '警告：多主机集群未启用 HA'
+        Add-Finding '集群' $cl.Name '多主机集群未启用 vSphere HA' '告警' '' 'ClusterHA'
+    } elseif ($haEnabled -and -not ($das -and $das.AdmissionControlEnabled)) {
+        $haStatus = '警告：未启用准入控制'
+        Add-Finding '集群' $cl.Name 'HA 已启用但未开启准入控制（资源不足时可能无法重启虚拟机）' '告警' '' 'ClusterHA'
+    }
+    $clusterHaRows.Add([PSCustomObject]@{
+        '集群' = $cl.Name
+        'HA 启用' = if ($haEnabled) { '是' } else { '否' }
+        '主机监控' = $hostMonitoring
+        '准入控制' = $admission
+        '故障切换级别' = $failover
+        '隔离响应' = $isolation
+        'DRS 启用' = if ($drsEnabled) { '是' } else { '否' }
+        'DRS 自动化级别' = $drsLevel
+        '状态' = $haStatus
+    })
+
+    # ---- 集群网络端口组（覆盖主机数 / VLAN 一致性） ----
+    $pgHosts = @{}; $pgVlan = @{}
+    foreach ($h in $ch) {
+        try {
+            foreach ($pg in @(Get-VirtualPortGroup -VMHost $h -ErrorAction Stop)) {
+                $pgName = [string]$pg.Name
+                if (-not $pgHosts.ContainsKey($pgName)) { $pgHosts[$pgName] = @(); $pgVlan[$pgName] = @() }
+                $pgHosts[$pgName] += $h.Name
+                $pgVlan[$pgName] += [string]$pg.VLanId
+            }
+        } catch {}
+    }
+    foreach ($pgName in ($pgHosts.Keys | Sort-Object)) {
+        $vl = @($pgVlan[$pgName] | Select-Object -Unique)
+        $visible = @($pgHosts[$pgName]).Count
+        $pgStatus = '正常'
+        if ($vl.Count -gt 1) {
+            $pgStatus = "警告：VLAN 不一致（$($vl -join '/')）"
+            Add-Finding '集群' $cl.Name "端口组 $pgName 在集群各主机上 VLAN 不一致（$($vl -join '/')）" '严重' '' 'ClusterNet'
+        } elseif ($visible -lt $ch.Count) {
+            $pgStatus = "警告：仅 $visible/$($ch.Count) 台主机可见"
+            Add-Finding '集群' $cl.Name "端口组 $pgName 未覆盖全部集群主机（$visible/$($ch.Count)）" '告警' '' 'ClusterNet'
+        }
+        $clusterNetRows.Add([PSCustomObject]@{
+            '集群' = $cl.Name
+            '端口组' = $pgName
+            'VLAN' = ($vl -join '/')
+            '可见主机数' = "$visible/$($ch.Count)"
+            '状态' = $pgStatus
+        })
+    }
+    foreach ($h in $ch) {
+        try {
+            foreach ($vs in @(Get-VirtualSwitch -VMHost $h -Standard -ErrorAction Stop)) {
+                if (-not $vs.Nic -or @($vs.Nic).Count -eq 0) {
+                    Add-Finding '集群' $cl.Name "标准交换机 $($vs.Name)（$($h.Name)）无物理上行链路" '告警' '' 'ClusterNet'
+                }
+            }
+        } catch {}
+    }
+
+    # ---- 集群共享存储 LUN 状态 ----
+    foreach ($d in $sharedDs) {
+        $visHosts = 0
+        try { $visHosts = @($d.ExtensionData.Host).Count } catch {}
+        $dUsed = [math]::Round($d.CapacityGB - $d.FreeSpaceGB, 1)
+        $dPct = if ($d.CapacityGB -gt 0) { [math]::Round($dUsed / $d.CapacityGB * 100, 1) } else { 0 }
+        $lunStatus = '正常'
+        if (-not $d.Accessible) {
+            $lunStatus = '严重：不可访问'
+            Add-Finding '集群' $cl.Name "共享存储 $($d.Name) 不可访问" '严重' '' 'ClusterLun'
+        } elseif ($visHosts -lt $ch.Count) {
+            $lunStatus = '警告：主机覆盖不足'
+            Add-Finding '集群' $cl.Name "共享存储 $($d.Name) 仅 $visHosts/$($ch.Count) 台集群主机可见" '告警' '' 'ClusterLun'
+        }
+        $clusterLunRows.Add([PSCustomObject]@{
+            '集群' = $cl.Name
+            '数据存储' = $d.Name
+            '类型' = $d.Type
+            '容量(GB)' = [math]::Round($d.CapacityGB, 1)
+            '使用率%' = $dPct
+            '可见主机数' = "$visHosts/$($ch.Count)"
+            '可访问' = $d.Accessible
+            '状态' = $lunStatus
+        })
+    }
+
+    # ---- 集群存储适配器状态 ----
+    foreach ($h in $ch) {
+        try {
+            foreach ($hba in @(Get-VMHostHba -VMHost $h -ErrorAction Stop)) {
+                $hbaStatus = [string]$hba.Status
+                $hbaConcl = if ($hbaStatus -match '(?i)online') { '正常' } else { "严重：状态 $hbaStatus" }
+                if ($hbaConcl -ne '正常') {
+                    Add-Finding '集群' $cl.Name "存储适配器 $($hba.Device)（$($h.Name)）状态 $hbaStatus" '严重' '' 'ClusterHba'
+                }
+                $clusterHbaRows.Add([PSCustomObject]@{
+                    '集群' = $cl.Name
+                    '主机' = $h.Name
+                    '适配器' = $hba.Device
+                    '类型' = $hba.Type
+                    '状态' = $hbaStatus
+                    '结论' = $hbaConcl
+                })
+            }
+        } catch {}
+    }
+
+    # ---- 集群内虚拟机状态 ----
+    $vmConnBad = @(); $vmToolsBad = 0; $vmSnap = 0; $vmOff = 0
+    foreach ($v in $cvm) {
+        $cs = ''
+        try { $cs = [string]$v.ExtensionData.Runtime.ConnectionState } catch {}
+        if ($cs -and $cs -ne 'connected') { $vmConnBad += "$($v.Name)($cs)" }
+        if ($v.PowerState -ne 'PoweredOn') { $vmOff++ }
+        $vr = $vmRowByName[[string]$v.Name]
+        if ($v.PowerState -eq 'PoweredOn' -and $vr -and $vr.'VMware Tools' -ne 'toolsOk') { $vmToolsBad++ }
+        if ($vr -and [int]$vr.'快照数' -gt 0) { $vmSnap++ }
+    }
+    if ($vmConnBad.Count -gt 0) {
+        Add-Finding '集群' $cl.Name ("集群内虚拟机连接异常: " + ($vmConnBad -join ', ')) '严重' '' 'ClusterVm'
+    }
+    $clusterVmRows.Add([PSCustomObject]@{
+        '集群' = $cl.Name
+        '虚拟机数' = $cvm.Count
+        '开机' = $cvm.Count - $vmOff
+        '关机' = $vmOff
+        'Tools 异常' = $vmToolsBad
+        '有快照' = $vmSnap
+        '连接异常' = $vmConnBad.Count
+        '状态' = if ($vmConnBad.Count -gt 0) { '严重：存在无法访问的虚拟机' } elseif ($vmToolsBad -gt 0 -or $vmSnap -gt 0) { '警告：部分虚拟机需优化' } else { '正常' }
+    })
+}
+
+# ---- 主机存储设备（SCSI LUN）运行状态（对应"存储设备状态"巡检项） ----
+foreach ($h in $hosts) {
+    try {
+        foreach ($lun in @(Get-ScsiLun -VMHost $h -ErrorAction Stop)) {
+            if ([string]$lun.LunType -eq 'cdrom') { continue }
+            $opState = ''
+            try { $opState = [string]$lun.ExtensionData.OperationalState } catch {}
+            if (-not $opState) { $opState = [string]$lun.State }
+            $lunConcl = '正常'
+            if ($opState -and $opState -notmatch '(?i)^(ok|normal)$') {
+                $lunConcl = "严重：$opState"
+                Add-Finding '主机' $h.Name "存储设备 $($lun.CanonicalName) 运行状态异常（$opState）" '严重' '' 'StorageDevice'
+            }
+            $storageDevRows.Add([PSCustomObject]@{
+                '主机' = $h.Name
+                '设备' = $lun.CanonicalName
+                '名称' = $lun.Name
+                '类型' = $lun.LunType
+                '容量(GB)' = if ($null -ne $lun.CapacityGB) { [math]::Round([double]$lun.CapacityGB, 1) } else { '-' }
+                '运行状态' = $opState
+                '多路径策略' = $lun.MultipathPolicy
+                '本地/共享' = if ($lun.IsLocal) { '本地' } else { '共享' }
+                '状态' = $lunConcl
+            })
+        }
+    } catch {}
+}
+
 # ==================== 6. ESXi 主机日志分析 ====================
 $logRows = [System.Collections.Generic.List[object]]::new()
 # Min：该模式在单个日志里至少要命中多少条才登记为问题。
@@ -1322,6 +1658,41 @@ try {
     }
 } catch {}
 
+# ==================== 9b. 报警转发配置（已转发的报警） ====================
+# 列出全部告警定义的报警动作（邮件 / SNMP Trap / 脚本等），并对"已触发但未配置转发"的告警登记问题，
+# 避免红色告警只停留在 vCenter 页面、没人收到通知。
+$alarmFwdRows = [System.Collections.Generic.List[object]]::new()
+$alarmActionMap = @{}
+try {
+    foreach ($ad in @(Get-AlarmDefinition -ErrorAction SilentlyContinue)) {
+        $acts = @()
+        try { $acts = @(Get-AlarmAction -AlarmDefinition $ad -ErrorAction SilentlyContinue) } catch {}
+        $types = @($acts | ForEach-Object { [string]$_.ActionType } | Where-Object { $_ } | Select-Object -Unique)
+        $targets = @()
+        foreach ($a in $acts) {
+            try { if ($a.To) { $targets += @($a.To) } } catch {}
+        }
+        $alarmActionMap[[string]$ad.Name] = $types
+        $alarmFwdRows.Add([PSCustomObject]@{
+            '告警名称' = $ad.Name
+            '告警状态' = if ($ad.Enabled) { '启用' } else { '停用' }
+            '转发方式' = if ($types.Count -gt 0) { $types -join ', ' } else { '未配置' }
+            '接收对象' = if ($targets.Count -gt 0) { (@($targets | Select-Object -Unique) -join '; ') } else { '-' }
+        })
+    }
+} catch {}
+if ($alarmFwdRows.Count -gt 0) {
+    foreach ($a in $alarmRows) {
+        $an = [string]$a.'告警名称'
+        $types = $alarmActionMap[$an]
+        if (-not $types -or @($types).Count -eq 0) {
+            # 对象用 vCenter 地址（不是触发告警的实体名）：该问题属于"报警转发配置"，
+            # 归到 vCenter 设备，否则矩阵「已转发的报警」列会被误判为通过。
+            Add-Finding '告警转发' $vCenter ("活动告警「$an」（对象 $($a.'对象')）未配置转发动作（无法通知运维）") '告警' '' 'AlarmFwd'
+        }
+    }
+}
+
 # ==================== 4c. 单机明细（每台虚拟机一个章节） ====================
 # 在所有数据采集完成后生成，保证告警/事件发现也能归入对应虚拟机
 $vmDetailHtml = @{}
@@ -1516,7 +1887,9 @@ $conclusion = if ($critCount -gt 0) { '存在严重问题，需立即处理' }
               else { '整体健康，无严重异常' }
 
 # ---- 设备列表（ESXi 主机 + vCenter）与发现归属 ----
-$vcDevice = if ($vcVM) { $vcVM.Name } else { $null }
+# 连接 vCenter 时始终保留一个 vCenter 设备列：即使没能定位 vCenter 虚拟机，
+# 集群 / 报警转发 / 数据存储等 vCenter 级检查结果也有归属设备，不会从设备页丢失。
+$vcDevice = if ($vcVM) { $vcVM.Name } elseif ($isVC) { 'vCenter Server' } else { $null }
 $devices = @($hosts | ForEach-Object { $_.Name })
 if ($vcDevice) { $devices += $vcDevice }
 $devFolder = @{}
@@ -1542,8 +1915,9 @@ $itemGroups = @(
     @{ Parent = '主机检查'; Items = @(
         @{ Key = 'Power';       Name = '电源状态';     Applies = 'host' },
         @{ Key = 'Connection';  Name = '连接状态';     Applies = 'host' },
-        @{ Key = 'Cpu';         Name = 'CPU 使用率';   Applies = 'all' },
-        @{ Key = 'Mem';         Name = '内存使用率';   Applies = 'all' },
+        @{ Key = 'HostUsage';   Name = '主机使用率';   Applies = 'host'; Keys = @('Cpu','Mem') },
+        @{ Key = 'Cpu';         Name = '主机 CPU 使用率'; Applies = 'all' },
+        @{ Key = 'Mem';         Name = '主机内存使用率'; Applies = 'all' },
         @{ Key = 'NetTp';       Name = '网络链路';     Applies = 'host' },
         @{ Key = 'HwHealth';    Name = '硬件健康';     Applies = 'host' },
         @{ Key = 'Ntp';         Name = 'NTP 服务';     Applies = 'host' },
@@ -1553,12 +1927,22 @@ $itemGroups = @(
         @{ Key = 'HostDs';      Name = '本机数据存储'; Applies = 'host'; Cat = '主机存储' }
     )},
     @{ Parent = '存储检查'; Items = @(
-        @{ Key = 'Datastore'; Name = '数据存储使用率'; Applies = 'vc'; Cat = '数据存储' }
+        @{ Key = 'Datastore';     Name = '数据存储使用率';   Applies = 'vc'; Cat = '数据存储' },
+        @{ Key = 'StorageDevice'; Name = '存储设备状态';     Applies = 'host' }
     )},
     @{ Parent = '虚拟机检查'; Items = @(
         @{ Key = 'Tools';    Name = 'VMware Tools 状态'; Applies = 'host' },
         @{ Key = 'Snapshot'; Name = '快照数量';          Applies = 'host' },
         @{ Key = 'VmPerf';   Name = '虚拟机性能';        Applies = 'host' }
+    )},
+    @{ Parent = '集群检查'; Items = @(
+        @{ Key = 'ClusterHostRes';  Name = '集群内主机资源状态';     Applies = 'vc' },
+        @{ Key = 'ClusterHostTime'; Name = '集群内主机时间配置';     Applies = 'vc' },
+        @{ Key = 'ClusterHA';       Name = '集群 HA 状态检查';       Applies = 'vc' },
+        @{ Key = 'ClusterNet';      Name = '集群网络端口组检查';     Applies = 'vc' },
+        @{ Key = 'ClusterLun';      Name = '集群共享存储 LUN 状态';  Applies = 'vc' },
+        @{ Key = 'ClusterHba';      Name = '集群存储适配器状态';     Applies = 'vc' },
+        @{ Key = 'ClusterVm';       Name = '集群内虚拟机状态';       Applies = 'vc' }
     )},
     @{ Parent = '日志检查'; Items = @(
         @{ Key = 'Log'; Name = '系统日志分析'; Applies = 'host'; Cat = '日志' }
@@ -1567,7 +1951,8 @@ $itemGroups = @(
         @{ Key = 'Cert'; Name = '证书有效期'; Applies = 'all'; Cat = '证书' }
     )},
     @{ Parent = '告警检查'; Items = @(
-        @{ Key = 'Alarm'; Name = '活动告警'; Applies = 'all'; Cat = '告警' }
+        @{ Key = 'Alarm';    Name = '监控报警信息'; Applies = 'all'; Cat = '^告警$' },
+        @{ Key = 'AlarmFwd'; Name = '已转发的报警'; Applies = 'vc' }
     )}
 )
 
@@ -1580,7 +1965,10 @@ function Get-ItemStatus {
     if ($Item.Cat) {
         $list = @($list | Where-Object { $_.'类别' -match $Item.Cat })
     } else {
-        $list = @($list | Where-Object { $_.'项' -eq $Item.Key })
+        # 支持一个巡检项汇总多个稳定标识（如"主机使用率"= CPU + 内存）
+        # 注意：$Item 是哈希表，$Item.Keys 会返回哈希表自身的所有键，必须用 ContainsKey 判断
+        $keys = if ($Item.ContainsKey('Keys')) { @($Item['Keys']) } else { @($Item['Key']) }
+        $list = @($list | Where-Object { $_.'项' -in $keys })
     }
     if ($list.Count -eq 0) { return 'success' }
     if (@($list | Where-Object { $_.'级别' -eq '严重' }).Count -gt 0) { return 'fail' }
@@ -1637,10 +2025,10 @@ $coverHtml = @"
             <table align="center" cellpadding="0" cellspacing="0" border="1" width="60%">
                 <tr><td class="blueCell">巡检目标（vCenter/ESXi）</td><td colspan="4">$(Esc $vCenter)</td></tr>
                 <tr><td class="blueCell">平台版本</td><td colspan="4">$($summary.'平台版本')</td></tr>
-                <tr><td class="blueCell">巡检范围</td><td colspan="4">ESXi 主机 $($hosts.Count) 台 / 虚拟机 $($vms.Count) 台 / 数据存储 $($ds.Count) 个</td></tr>
+                <tr><td class="blueCell">巡检范围</td><td colspan="4">ESXi 主机 $($hosts.Count) 台 / 虚拟机 $($vms.Count) 台 / 数据存储 $($ds.Count) 个$(if ($clusters.Count -gt 0) { " / 集群 $($clusters.Count) 个" } else { '' })</td></tr>
                 <tr><td class="blueCell">巡检结论</td><td colspan="4">$conclusion（严重 $critCount 项 / 告警 $warnCount 项）</td></tr>
                 <tr><td class="blueCell">巡检时间</td><td colspan="4" name="insDate">$($startTime.ToString('yyyy-MM-dd HH:mm:ss'))</td></tr>
-                <tr><td class="blueCell">工具版本</td><td colspan="4">vSphere Inspection Script (PowerCLI)</td></tr>
+                <tr><td class="blueCell">工具版本</td><td colspan="4">vSphere Inspection Script (PowerCLI) v$ScriptVersion</td></tr>
             </table>
         </div>
     </body>
@@ -1734,6 +2122,7 @@ $treeHtml = @"
       <li><span class="cover"><a href="head/cover.html" target="mFrame">&nbsp;封面</a></span></li>
       <li><span class="collect"><a href="head/inspectCollect.html" target="mFrame">&nbsp;统计总览</a></span></li>
       <li><span class="collect"><a href="summary/Common.html" target="mFrame">&nbsp;巡检结果矩阵</a></span></li>
+      <li><span class="collect"><a href="cluster/index.html" target="mFrame">&nbsp;集群巡检</a></span></li>
       <li><span class="collect"><a target="mFrame">&nbsp;设备明细</a></span>
         <ul>
 $($treeDevLinks -join "`n")
@@ -1921,13 +2310,75 @@ $appendixHtml = @"
                 <tr><td class="blueCell">结束时间</td><td colspan="4">$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')</td></tr>
                 <tr><td class="blueCell">巡检阈值</td><td colspan="4">CPU ≥ $CpuWarn% / 内存 ≥ $MemWarn% / 数据存储 ≥ $DsWarn%（告警）、≥ $DsCrit%（严重）/ 证书剩余 ≤ $CertWarnDays 天（告警）</td></tr>
                 <tr><td class="blueCell">事件范围</td><td colspan="4">近 $Days 天错误/警告事件（最多 $EventMax 条）</td></tr>
-                <tr><td class="blueCell">工具说明</td><td colspan="4">vSphere Inspection Script（基于 VMware PowerCLI），报告由脚本自动生成</td></tr>
+                <tr><td class="blueCell">工具说明</td><td colspan="4">vSphere Inspection Script v$ScriptVersion（基于 VMware PowerCLI），报告由脚本自动生成</td></tr>
             </table>
         </div>
     </body>
 </html>
 "@
 Write-HtmlFile (Join-Path $reportDir 'data\head\appendix.html') $appendixHtml
+
+# ---- 5b) data/cluster/index.html（集群专项巡检） ----
+New-Item -ItemType Directory -Force (Join-Path $reportDir 'data\cluster') | Out-Null
+$clusterNote = if ($clusters.Count -eq 0) {
+    '<p style="color:#888;font-style:italic">未发现集群（当前环境可能为独立 ESXi 主机，或无权限读取集群信息）。</p>'
+} else {
+    '<p style="color:#666;font-size:12px">说明：下列检查项与巡检矩阵「集群检查」一一对应；未通过项会以红色/橙色标记，逐设备明细见左侧「设备明细 → vCenter」。</p>'
+}
+$clusterOverviewTbl = New-Table -Data $clusterRows     -Columns @('集群','主机数','CPU 核数','内存(GB)','CPU 使用率%','内存使用率%','vCPU 超分比','共享存储数','虚拟机数','HA','DRS','状态')
+$clusterHostTbl     = New-Table -Data $clusterHostRows -Columns @('集群','主机','连接状态','CPU 核数','内存(GB)','CPU 使用率%','内存使用率%','虚拟机数')
+$clusterTimeTbl     = New-Table -Data $clusterTimeRows -Columns @('集群','主机','NTP 服务器','NTP 服务','状态')
+$clusterHaTbl       = New-Table -Data $clusterHaRows   -Columns @('集群','HA 启用','主机监控','准入控制','故障切换级别','隔离响应','DRS 启用','DRS 自动化级别','状态')
+$clusterNetTbl      = New-Table -Data $clusterNetRows  -Columns @('集群','端口组','VLAN','可见主机数','状态')
+$clusterLunTbl      = New-Table -Data $clusterLunRows  -Columns @('集群','数据存储','类型','容量(GB)','使用率%','可见主机数','可访问','状态')
+$clusterHbaTbl      = New-Table -Data $clusterHbaRows  -Columns @('集群','主机','适配器','类型','状态','结论')
+$clusterVmTbl       = New-Table -Data $clusterVmRows   -Columns @('集群','虚拟机数','开机','关机','Tools 异常','有快照','连接异常','状态')
+$storageDevTbl      = New-Table -Data $storageDevRows  -Columns @('主机','设备','名称','类型','容量(GB)','运行状态','多路径策略','本地/共享','状态')
+$clusterHtml = @"
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+    <head>
+        <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+        <link href='../css/collect.css' rel='stylesheet' type='text/css'>
+        <title>集群巡检</title>
+        <style>
+            body { font-size: 13px; background-color: #FFF; margin: 12px; }
+            table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+            table th, table td { border: 1px solid #9e9fa2; padding: 4px 8px; font-size: 13px; text-align: left; }
+            table th { background: #D7D7D7; }
+            h1 { background: #d4d5d5; padding: 12px; font-size: 24px; }
+            h2 { background: #e4e5e6; border-left: 6px solid #9e9fa2; padding: 6px 10px; font-size: 17px; margin-top: 22px; }
+            .crit { color: #e83917; font-weight: bold; }
+            .warn { color: #f57c00; font-weight: bold; }
+            .empty { color: #888; font-style: italic; }
+        </style>
+    </head>
+    <body>
+        <h1>集群巡检</h1>
+        <p style="color:#666;font-size:12px">巡检目标：$(Esc $vCenter)　集群数量：$($clusters.Count)　生成时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')</p>
+$clusterNote
+        <h2>集群概览</h2>
+$clusterOverviewTbl
+        <h2>集群内主机资源状态</h2>
+$clusterHostTbl
+        <h2>集群内主机时间配置（NTP）</h2>
+$clusterTimeTbl
+        <h2>集群 HA 状态检查</h2>
+$clusterHaTbl
+        <h2>集群网络端口组检查</h2>
+$clusterNetTbl
+        <h2>集群共享存储 LUN 状态</h2>
+$clusterLunTbl
+        <h2>集群存储适配器状态</h2>
+$clusterHbaTbl
+        <h2>集群内虚拟机状态</h2>
+$clusterVmTbl
+        <h2>主机存储设备状态（SCSI LUN）</h2>
+$storageDevTbl
+    </body>
+</html>
+"@
+Write-HtmlFile (Join-Path $reportDir 'data\cluster\index.html') $clusterHtml
 
 # ---- 6) data/summary/Common.html（巡检结果矩阵：巡检项 × 设备） ----
 $msb = [Text.StringBuilder]::new()
@@ -2095,8 +2546,16 @@ foreach ($dev in $devices) {
         Add-DevSection $body 'DiskLatency' '磁盘延迟与磁盘对应表' ((New-Table -Data @($vcRows | Where-Object { $_.'指标' -match '延迟|VMDK' }) -Columns @('指标','数值','说明')) + '<h3>虚拟磁盘与挂载点对应表</h3>' + (New-Table -Data $vcDiskRows -Columns @('虚拟磁盘','挂载点','容量(GB)','使用率%','已用(GB)','可用(GB)','文件系统','VMDK 文件')))
         Add-DevSection $body 'Datastore' '数据存储巡检' (New-Table -Data $dsRows -Columns @('名称','类型','容量(GB)','已用(GB)','可用(GB)','使用率%','状态'))
         Add-DevSection $body 'Cert' '证书有效期' (New-Table -Data @($certRows | Where-Object { $_.'对象' -eq $vCenter }) -Columns @('对象','类型','到期时间','剩余天数','状态'))
-        Add-DevSection $body 'Alarm' '当前触发的告警' (New-Table -Data $alarmRows -Columns @('触发时间','级别','对象','告警名称'))
+        Add-DevSection $body 'Alarm' '监控报警信息（当前触发的告警）' (New-Table -Data $alarmRows -Columns @('触发时间','级别','对象','告警名称'))
         Add-DevSection $body 'Events' '错误/警告事件' (New-Table -Data $eventRows -Columns @('时间','级别','对象','事件'))
+        Add-DevSection $body 'AlarmFwd' '已转发的报警（报警动作配置）' (New-Table -Data $alarmFwdRows -Columns @('告警名称','告警状态','转发方式','接收对象'))
+        Add-DevSection $body 'ClusterHostRes' '集群内主机资源状态' (New-Table -Data $clusterRows -Columns @('集群','主机数','CPU 核数','内存(GB)','CPU 使用率%','内存使用率%','vCPU 超分比','共享存储数','虚拟机数','状态'))
+        Add-DevSection $body 'ClusterHostTime' '集群内主机时间配置' (New-Table -Data $clusterTimeRows -Columns @('集群','主机','NTP 服务器','NTP 服务','状态'))
+        Add-DevSection $body 'ClusterHA' '集群 HA 状态检查' (New-Table -Data $clusterHaRows -Columns @('集群','HA 启用','主机监控','准入控制','故障切换级别','隔离响应','DRS 启用','DRS 自动化级别','状态'))
+        Add-DevSection $body 'ClusterNet' '集群网络端口组检查' (New-Table -Data $clusterNetRows -Columns @('集群','端口组','VLAN','可见主机数','状态'))
+        Add-DevSection $body 'ClusterLun' '集群共享存储 LUN 状态' (New-Table -Data $clusterLunRows -Columns @('集群','数据存储','类型','容量(GB)','使用率%','可见主机数','可访问','状态'))
+        Add-DevSection $body 'ClusterHba' '集群存储适配器状态' (New-Table -Data $clusterHbaRows -Columns @('集群','主机','适配器','类型','状态','结论'))
+        Add-DevSection $body 'ClusterVm' '集群内虚拟机状态' (New-Table -Data $clusterVmRows -Columns @('集群','虚拟机数','开机','关机','Tools 异常','有快照','连接异常','状态'))
     } else {
         $hostRow = @($hostRows | Where-Object { $_.'主机名' -eq $dev })
         $vmNames = if ($vmNamesByHost.ContainsKey([string]$dev)) { @($vmNamesByHost[[string]$dev]) } else { @() }
@@ -2105,10 +2564,12 @@ foreach ($dev in $devices) {
         Add-DevSection $body 'Connection' '连接状态与版本' (New-Table -Data @($hostRow | Select-Object '主机名','连接状态','版本','制造商/型号') -Columns @('主机名','连接状态','版本','制造商/型号'))
         Add-DevSection $body 'Cpu' 'CPU 使用率' (New-Table -Data @($hostRow | Select-Object '主机名','CPU 使用率%','CPU 峰值%') -Columns @('主机名','CPU 使用率%','CPU 峰值%') )
         Add-DevSection $body 'Mem' '内存使用率' (New-Table -Data @($hostRow | Select-Object '主机名','内存使用率%','内存峰值%') -Columns @('主机名','内存使用率%','内存峰值%'))
+        Add-DevSection $body 'HostUsage' '主机使用率（综合）' (New-Table -Data @($hostRow | Select-Object '主机名','CPU 使用率%','CPU 峰值%','内存使用率%','内存峰值%','网络吞吐(KBps)') -Columns @('主机名','CPU 使用率%','CPU 峰值%','内存使用率%','内存峰值%','网络吞吐(KBps)'))
         Add-DevSection $body 'NetTp' '网络吞吐与网络配置' ((New-Table -Data @($hostRow | Select-Object '主机名','网络吞吐(KBps)') -Columns @('主机名','网络吞吐(KBps)')) + '<h3>VMkernel 端口</h3>' + (New-Table -Data @($vmkRows | Where-Object { $_.'主机' -eq $dev }) -Columns @('主机','端口组','IP','服务')) + '<h3>物理网卡</h3>' + (New-Table -Data @($pnicRows | Where-Object { $_.'主机' -eq $dev }) -Columns @('主机','物理网卡','链路','MAC')))
         Add-DevSection $body 'HwHealth' '硬件健康（传感器）' (New-Table -Data @($hostRow | Select-Object '主机名','硬件健康') -Columns @('主机名','硬件健康'))
         Add-DevSection $body 'PowerDetail' '电源详情' (New-Table -Data @($hostRow | Select-Object '主机名','电源状态','电源策略','电源冗余状态','电源部件健康') -Columns @('主机名','电源状态','电源策略','电源冗余状态','电源部件健康'))
         Add-DevSection $body 'HostDs' '本机可见数据存储' (New-Table -Data @($hostDsRows | Where-Object { $_.'主机' -eq $dev }) -Columns @('主机','数据存储','类型','容量(GB)','已用(GB)','可用(GB)','使用率%','可访问','本地/共享','状态'))
+        Add-DevSection $body 'StorageDevice' '存储设备状态（SCSI LUN）' (New-Table -Data @($storageDevRows | Where-Object { $_.'主机' -eq $dev }) -Columns @('设备','名称','类型','容量(GB)','运行状态','多路径策略','本地/共享','状态'))
         Add-DevSection $body 'Ntp' 'NTP 服务' (New-Table -Data @($hostRow | Select-Object '主机名','NTP') -Columns @('主机名','NTP'))
         $scratchFind = @($f | Where-Object { $_.'问题' -match 'Scratch' })
         Add-DevSection $body 'Scratch' '日志目录（Scratch）配置' $(if ($scratchFind) { New-Table -Data $scratchFind -Columns @('问题','级别','处理建议') } else { '<p>正常：未触发 Scratch 告警（日志目录位于持久存储）。</p>' })
